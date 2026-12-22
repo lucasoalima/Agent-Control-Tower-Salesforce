@@ -4,6 +4,10 @@ on:
     types: [opened, reopened, synchronize]
     branches: [main]
 
+concurrency:
+  group: dependabot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
   pull-requests: write
@@ -12,20 +16,43 @@ jobs:
   auto-merge:
     if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Read verified Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@d7267f607e9d3fb96fc2fbe83e0af444713e90b7
-      - name: Enable auto-merge for patch updates
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch' && steps.metadata.outputs.maintainer-changes == 'false'
+      - name: Approve and merge eligible updates after CI
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+          REQUIRED_CHECKS: '["backend","frontend"]'
         run: |
+          if ! jq -e 'type == "array" and length > 0 and all(.[]; .maintainerChanges == false and (.updateType == "version-update:semver-patch" or (.updateType == "version-update:semver-minor" and (.prevVersion | test("^[1-9][0-9]*[.][0-9]+([.][0-9]+)?$")))))' <<< "$DEPENDENCIES" >/dev/null; then
+            echo "Manual dependency review required."
+            exit 0
+          fi
           files=$(gh pr diff "$PR_URL" --name-only)
           if printf '%s\n' "$files" | grep -q '^\.github/'; then
             echo "Workflow changes require manual review."
             exit 0
           fi
-          gh pr merge "$PR_URL" --auto --merge --match-head-commit "$HEAD_SHA"
+          for attempt in $(seq 1 120); do
+            pr=$(gh pr view "$PR_URL" --json state,headRefOid,isDraft,statusCheckRollup)
+            if ! jq -e --arg head "$HEAD_SHA" '.state == "OPEN" and .headRefOid == $head and .isDraft == false' <<< "$pr" >/dev/null; then
+              exit 0
+            fi
+            if jq -e --argjson names "$REQUIRED_CHECKS" '.statusCheckRollup as $checks | all($names[]; . as $name | any($checks[]; .name == $name and .status == "COMPLETED" and .conclusion == "SUCCESS"))' <<< "$pr" >/dev/null; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" -f event=APPROVE -f "commit_id=$HEAD_SHA" -f 'body=Dependabot patch/minor update verified by required CI.'
+              gh pr merge "$PR_URL" --auto --merge --match-head-commit "$HEAD_SHA"
+              exit 0
+            fi
+            if jq -e --argjson names "$REQUIRED_CHECKS" 'any(.statusCheckRollup[]; (.name as $name | $names | index($name)) != null and .status == "COMPLETED" and .conclusion != "SUCCESS")' <<< "$pr" >/dev/null; then
+              echo "Required CI did not pass."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Required CI not available within the wait period."
